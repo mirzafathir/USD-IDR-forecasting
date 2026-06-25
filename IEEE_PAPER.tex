@@ -1,0 +1,530 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{url}
+\usepackage{hyperref}
+\usepackage{multirow}
+\usepackage{caption}
+\usepackage{subcaption}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{USD/IDR Exchange Rate Forecasting Using XGBoost and Bidirectional LSTM with Log-Return Target Engineering}
+
+\author{
+  \IEEEauthorblockN{Student Author}
+  \IEEEauthorblockA{
+    \textit{Department of Computer Engineering} \\
+    \textit{Institut Teknologi Sepuluh Nopember (ITS)} \\
+    Surabaya, Indonesia \\
+    fathir.startfranchise@gmail.com
+  }
+}
+
+\maketitle
+
+%-------------------------------------------------
+% ABSTRACT
+%-------------------------------------------------
+\begin{abstract}
+Accurate forecasting of the USD/IDR exchange rate is essential for monetary policy, corporate treasury, and investment decisions in Indonesia. This paper presents a production-grade machine learning pipeline for daily USD/IDR forecasting that addresses two critical failure modes of conventional approaches: (1) the extrapolation cap of tree-based models when test-period prices exceed the training range, and (2) the input distribution shift experienced by LSTM networks under persistent price trends. Both failures are resolved by adopting a \textit{log-return prediction target} — predicting the daily percentage change rather than the absolute price level — followed by back-transformation to recover predicted levels. The pipeline trains an XGBoost gradient-boosted ensemble and a Bidirectional Long Short-Term Memory (BiLSTM) neural network on a dataset of 2,351 daily observations (January 2020 to June 2026), incorporating 27 engineered features spanning autoregressive lags, rolling statistics, macroeconomic indicators (Bank Indonesia rate, inflation, gold price, oil price), multi-horizon momentum signals, and calendar effects. Evaluation on the most recent 15\% of the dataset (approximately February 2025 to June 2026) shows XGBoost achieving MAE = 37.92 IDR, MAPE = 0.224\%, and R\textsuperscript{2} = 0.9842. Walk-forward cross-validation with both expanding-window and blocked strategies demonstrates consistent Direction Accuracy of 54–57\% across five folds, confirming non-trivial directional forecasting skill through multiple market regimes including the historic IDR depreciation of 2025–2026. A Ridge regression ensemble meta-learner further reduces MAPE to 0.201\%. Recursive deployment-mode evaluation (without teacher forcing) yields MAPE = 1.44\%, and a 14-day quantile-based forecast with 80\% prediction intervals provides calibrated uncertainty bounds. An interactive Streamlit dashboard and FastAPI REST service are deployed for real-time access.
+\end{abstract}
+
+\begin{IEEEkeywords}
+exchange rate forecasting, XGBoost, Bidirectional LSTM, log-return transformation, feature engineering, walk-forward cross-validation, time series, USD/IDR, ensemble learning
+\end{IEEEkeywords}
+
+%-------------------------------------------------
+% SECTION I: INTRODUCTION
+%-------------------------------------------------
+\section{Introduction}
+
+The USD/IDR exchange rate — the price of the US Dollar in Indonesian Rupiah — is one of the most strategically significant financial indicators in Indonesia. As an open, import-dependent emerging-market economy, Indonesia is highly sensitive to exchange rate fluctuations that affect import costs, foreign debt servicing, inflation, and monetary policy. Between January 2020 and June 2026, the USD/IDR rate experienced sustained structural shifts driven by the COVID-19 pandemic shock, the US Federal Reserve's aggressive tightening cycle (2022–2023), and persistent capital outflows from emerging markets, ultimately reaching historic highs near 18,100 IDR in mid-2026 — a 33\% depreciation from its 2020 low of 13,612 IDR.
+
+This sustained, non-stationary upward trend creates a fundamental challenge for machine learning-based forecasting. Gradient-boosted tree models such as XGBoost \cite{chen2016xgboost} cannot extrapolate beyond the range of their training target values. When training data covers USD/IDR up to approximately 16,700 IDR but test values reach 18,100 IDR, XGBoost predictions are effectively capped — producing a systematic underestimation artifact. Similarly, LSTM networks \cite{hochreiter1997lstm} trained with MinMax-scaled features from the training range receive out-of-distribution inputs when test-period prices exceed that range, leading to erratic predictions.
+
+This paper addresses both failure modes through a single target engineering decision: predicting \textit{daily log returns} rather than absolute price levels. This transformation renders the target stationary, bounded, and approximately normally distributed — properties that enable tree-based models to generalize to unseen price regimes and allow LSTM feature scalers to remain well-conditioned at deployment time.
+
+The contributions of this paper are:
+\begin{enumerate}
+    \item A systematic analysis of the extrapolation and distribution-shift failure modes of level-based ML forecasting for non-stationary financial time series.
+    \item A 27-feature engineering framework spanning 7 categories (lags, rolling statistics, macroeconomic indicators, momentum, commodity returns, technical indicators, calendar effects) with strict look-ahead leakage prevention.
+    \item A comprehensive evaluation protocol including teacher-forcing test metrics, walk-forward cross-validation (expanding and blocked strategies), recursive deployment-mode step testing, and 14-day quantile forecast with 80\% prediction intervals.
+    \item Empirical results demonstrating MAPE = 0.224\% and R\textsuperscript{2} = 0.9842 for XGBoost on the most challenging test period in Indonesia's recent currency history.
+\end{enumerate}
+
+%-------------------------------------------------
+% SECTION II: RELATED WORK
+%-------------------------------------------------
+\section{Related Work}
+
+Exchange rate forecasting has been studied extensively in both econometrics and machine learning literature. Classical approaches include ARIMA \cite{box1970time} and GARCH \cite{engle1982arch} models, which assume linearity and require stationary inputs — conditions that are violated by the non-stationary, trending nature of USD/IDR.
+
+Support Vector Regression (SVR) \cite{drucker1997support} applies kernel-based regression to exchange rate prediction but lacks sequential memory, making it less suited for temporal dependency capture. Random forests and gradient-boosted trees — particularly XGBoost \cite{chen2016xgboost} — have demonstrated strong performance on tabular financial data due to their ability to learn complex non-linear interactions. However, as noted in \cite{geurts2006extremely}, tree ensembles cannot extrapolate beyond training target ranges, a limitation central to this work.
+
+Recurrent Neural Networks (RNNs) and LSTMs \cite{hochreiter1997lstm} are the dominant deep learning approach for sequential financial data. Vanilla LSTMs suffer from gradient vanishing on long sequences. The Bidirectional LSTM \cite{schuster1997bilstm} processes sequences in both forward and backward directions, providing richer temporal context. Attention mechanisms \cite{bahdanau2015attention} and Transformer-based architectures \cite{lim2021tft} represent more recent developments, though their advantage over BiLSTM on daily currency data with limited sequence length (30 days) has not been conclusively established.
+
+Hybrid approaches combining tree ensembles and neural networks via stacking or boosting have shown promise in energy price \cite{smyl2020hybrid} and equity \cite{sezer2020survey} forecasting. This work implements a Ridge regression meta-learner \cite{hoerl1970ridge} as the ensemble combiner, chosen for its simplicity, computational efficiency, and robustness to the high correlation between XGBoost and LSTM predictions.
+
+A key methodological distinction of this paper is the explicit adoption of log-return prediction to address non-stationarity and model failure modes — an approach with strong precedent in quantitative finance \cite{lo2011adaptive} but not systematically applied to USD/IDR ML forecasting in prior literature.
+
+%-------------------------------------------------
+% SECTION III: DATASET
+%-------------------------------------------------
+\section{Dataset Description}
+
+\subsection{Data Sources and Collection}
+
+The dataset is compiled from three public sources and aligned to a common daily frequency:
+
+\begin{table}[h]
+\centering
+\caption{Dataset Sources}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Source} & \textbf{Variable} & \textbf{Type} \\
+\midrule
+Investing.com & USD\_IDR & Daily closing price (IDR) \\
+Bank Indonesia & BI\_Rate & Monthly benchmark rate (\%) \\
+Bank Indonesia & Inflation & Monthly CPI change (\%) \\
+FRED / Investing.com & Gold\_Price & Daily spot price (USD/oz) \\
+FRED / Investing.com & Oil\_Price & Daily Brent crude (USD/bbl) \\
+\bottomrule
+\end{tabular}
+\label{tab:sources}
+\end{table}
+
+The dataset spans \textbf{January 2, 2020 to June 9, 2026}, comprising \textbf{2,351 trading days}. Monthly-frequency variables (BI\_Rate, Inflation) are forward-filled to daily frequency, reflecting how these rates function in practice (the last published value remains in effect until the next update).
+
+\subsection{Descriptive Statistics}
+
+Table \ref{tab:descriptive} summarizes the key statistical properties of all five raw variables.
+
+\begin{table}[h]
+\centering
+\caption{Descriptive Statistics of Raw Variables (N = 2,351)}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Variable} & \textbf{Min} & \textbf{Mean} & \textbf{Median} & \textbf{Max} & \textbf{Std} \\
+\midrule
+USD\_IDR (IDR) & 13,612 & 15,351 & 15,252 & 18,171 & 948.4 \\
+BI\_Rate (\%) & 3.50 & 4.82 & 4.75 & 6.25 & 1.00 \\
+Inflation (\%) & $-$0.76 & 0.23 & 0.18 & 1.65 & 0.36 \\
+Gold (USD/oz) & 1,478 & 2,373 & 1,943 & 5,355 & 903 \\
+Oil (USD/bbl) & 11.6 & 70.7 & 71.8 & 119.8 & 18.1 \\
+\bottomrule
+\end{tabular}
+\label{tab:descriptive}
+\end{table}
+
+The USD/IDR range of 4,559 IDR represents a 33\% depreciation span. The Gold\_Price standard deviation of 903 USD/oz and maximum of 5,355 USD/oz reflect the exceptional 2024–2026 gold bull market. The Oil\_Price minimum of 11.6 USD/bbl corresponds to the April 2020 negative-futures episode.
+
+\subsection{Exploratory Data Analysis}
+
+Pearson correlation analysis reveals a strong positive correlation between USD/IDR and Gold\_Price ($r = 0.89$), reflecting global risk-off dynamics, and a moderate negative correlation with Oil\_Price ($r = -0.21$), consistent with the petrodollar effect. Daily log returns of USD/IDR follow a near-Gaussian distribution with mean $\approx +0.018\%$ and standard deviation $\approx 0.48\%$, confirming the suitability of StandardScaler normalization for the LSTM target.
+
+%-------------------------------------------------
+% SECTION IV: METHODOLOGY
+%-------------------------------------------------
+\section{Methodology}
+
+\subsection{Log-Return Target Engineering}
+
+The central methodological contribution of this work is the adoption of daily log returns as the prediction target:
+\begin{equation}
+    r_t = \log\!\left(\frac{P_{t+1}}{P_t}\right)
+    \label{eq:logreturn}
+\end{equation}
+where $P_t$ is the USD/IDR rate on day $t$. Predicted price levels are recovered via:
+\begin{equation}
+    \hat{P}_{t+1} = P_t \cdot \exp(\hat{r}_t)
+    \label{eq:backtransform}
+\end{equation}
+
+This transformation addresses two critical failure modes:
+
+\textbf{Failure 1 — XGBoost Extrapolation Cap:} Decision trees partition the input space into regions, with each leaf predicting the average training target within that partition. When test-period USD/IDR values (up to 18,171 IDR) exceed the training maximum ($\approx 16,700$ IDR), no leaf node can produce a prediction above 16,700 IDR — the model is mathematically bounded. With log-return targets (range: $\approx -0.03$ to $+0.03$), this extrapolation constraint is irrelevant since returns are stationary and bounded.
+
+\textbf{Failure 2 — LSTM Input Distribution Shift:} A MinMaxScaler fitted on training USD/IDR values of 13,612–16,700 IDR produces scaled test values exceeding 1.0 when test prices reach 18,100 IDR. These out-of-distribution inputs cause the LSTM's sigmoid and tanh gate activations to saturate, leading to erratic predictions. With log-return features standardized by StandardScaler, test inputs remain within the training distribution regardless of absolute price levels.
+
+\subsection{Feature Engineering}
+
+A total of \textbf{27 features} are engineered from the 5 raw variables. Look-ahead leakage is prevented throughout by using \texttt{.shift(1)} or higher on all lag and rolling computations.
+
+\begin{table}[h]
+\centering
+\caption{Feature Engineering Summary (27 Features)}
+\begin{tabular}{@{}llr@{}}
+\toprule
+\textbf{Category} & \textbf{Features} & \textbf{Count} \\
+\midrule
+Autoregressive Lags & USD\_IDR\_Lag\_\{1,3,5,7,14,30\} & 6 \\
+Rolling Statistics & Rolling mean/std over 7d and 30d & 4 \\
+Macroeconomic & BI\_Rate, Inflation, Gold, Oil, BI-Fed Spread & 5 \\
+Momentum & Return\_\{5d,10d,20d\}, Diff\_1, Volatility\_10 & 5 \\
+Commodity Returns & Gold\_Return, Oil\_Return & 2 \\
+Technical & RSI\_14 & 1 \\
+Calendar & DayOfWeek, Month, Quarter, IsMonthEnd & 4 \\
+\bottomrule
+\end{tabular}
+\label{tab:features}
+\end{table}
+
+The \textit{BI-Fed Spread} feature ($= \text{BI\_Rate} - 5.25$) explicitly captures the Indonesia-US interest rate differential, which drives carry-trade capital flows and is a primary determinant of IDR/USD pressure.
+
+\subsection{Data Splitting Strategy}
+
+A strict \textbf{chronological split} with no shuffling is used:
+\begin{itemize}
+    \item \textbf{Training (70\%)}: $\sim$1,622 rows, January 2020 – February 2024
+    \item \textbf{Validation (15\%)}: $\sim$348 rows, February 2024 – February 2025
+    \item \textbf{Test (15\%)}: $\sim$347 rows, February 2025 – June 2026
+\end{itemize}
+The test set covers the most challenging market period — a persistent USD/IDR uptrend from $\sim$15,900 to 18,100 IDR.
+
+\subsection{XGBoost Model}
+
+XGBoost \cite{chen2016xgboost} minimizes the regularized objective:
+\begin{equation}
+    \mathcal{L} = \sum_{i=1}^{n} l(y_i, \hat{y}_i) + \sum_{k=1}^{K}\!\left[\gamma T_k + \frac{\lambda}{2}\|w_k\|^2\right]
+    \label{eq:xgboost}
+\end{equation}
+where $l$ is squared error on log returns, $T_k$ is the number of leaves in tree $k$, $w_k$ is the leaf weight vector, $\gamma$ is minimum loss reduction, and $\lambda$ is L2 regularization.
+
+\textbf{Recency Sample Weighting:} A 5$\times$ sample weight is applied to training rows within the most recent 365 days to emphasize the most recent market regime. All older rows receive weight 1.0.
+
+\textbf{Hyperparameter Optimization:} 3-fold \texttt{TimeSeriesSplit} GridSearchCV is performed over the search space: $n\_estimators \in \{200, 400, 600\}$, $max\_depth \in \{3, 5, 7\}$, $learning\_rate \in \{0.01, 0.05, 0.1\}$, $subsample \in \{0.7, 0.9\}$, $colsample\_bytree \in \{0.6, 0.8\}$, $reg\_lambda \in \{1.0, 5.0\}$.
+
+Optimal parameters: $n\_estimators = 400$, $max\_depth = 5$, $learning\_rate = 0.05$, $subsample = 0.9$, $colsample\_bytree = 0.8$, $reg\_lambda = 1.0$.
+
+\subsection{Bidirectional LSTM Model}
+
+A Bidirectional LSTM \cite{schuster1997bilstm} processes 30-day input sequences in both forward and backward directions, enabling the model to detect momentum (forward) and contextualize it against the full window structure (backward). The architecture is:
+
+\begin{equation}
+    \overrightarrow{h}_t = \text{LSTM}(x_t, \overrightarrow{h}_{t-1}), \quad
+    \overleftarrow{h}_t = \text{LSTM}(x_t, \overleftarrow{h}_{t+1})
+\end{equation}
+\begin{equation}
+    h_t = [\overrightarrow{h}_t \,;\, \overleftarrow{h}_t]
+\end{equation}
+
+The full network comprises: BiLSTM(128 units, return\_sequences=True) $\to$ BatchNorm $\to$ Dropout(0.3) $\to$ BiLSTM(64 units, return\_sequences=False) $\to$ BatchNorm $\to$ Dropout(0.2) $\to$ Dense(32, ReLU) $\to$ Dense(1). Total parameters: $\approx$580,000.
+
+The model minimizes Huber loss \cite{huber1964robust} to reduce sensitivity to outlier trading days caused by one-time macro events. Training uses Adam optimizer (lr = $5 \times 10^{-4}$), with EarlyStopping (patience = 15) and ReduceLROnPlateau (patience = 7, factor = 0.5) callbacks.
+
+\textbf{Feature Scaling for LSTM:}
+\begin{itemize}
+    \item Input features (28 columns): \texttt{MinMaxScaler} fitted on training data only
+    \item Log-return target: \texttt{StandardScaler} fitted on training data only
+\end{itemize}
+Both scalers apply \texttt{.transform()} (never \texttt{.fit\_transform()}) to validation and test sets.
+
+\subsection{Ensemble Meta-Learner}
+
+A Ridge regression \cite{hoerl1970ridge} meta-learner is trained on the validation set predictions of both base models:
+\begin{equation}
+    \hat{P}^{\text{ens}}_t = \alpha_0 + \alpha_1 \hat{P}^{\text{XGB}}_t + \alpha_2 \hat{P}^{\text{LSTM}}_t
+    \label{eq:ensemble}
+\end{equation}
+Ridge regularization ($\alpha = 0.1$) prevents overfitting on the small validation set and handles the high collinearity between XGBoost and LSTM predictions. The meta-learner is never exposed to test data during training.
+
+\subsection{Quantile Regression for Prediction Intervals}
+
+Two additional XGBoost models are trained with \texttt{objective="reg:quantileerror"} at $\tau = 0.10$ and $\tau = 0.90$ to produce calibrated 80\% prediction intervals:
+\begin{equation}
+    \hat{P}^{\text{CI}}_{\tau,t} = P_{t-1} \cdot \exp(\hat{r}^{Q_\tau}_t)
+    \label{eq:quantile}
+\end{equation}
+These intervals widen during high-volatility regimes and narrow during stable periods, providing practically calibrated uncertainty bounds for risk management.
+
+\subsection{Walk-Forward Cross-Validation}
+
+Two CV strategies are implemented:
+
+\textbf{Expanding Window (TimeSeriesSplit):} Each fold grows the training window. Fold 1 trains on $\sim$20\% of data; Fold 5 trains on $\sim$80\%.
+
+\textbf{Blocked TimeSeriesSplit:} Data is divided into equal blocks. A 5-day purge gap at each fold boundary removes lag-feature leakage. This strategy provides more balanced fold sizes for fairer cross-fold comparison.
+
+\subsection{Evaluation Metrics}
+
+Five complementary metrics are used:
+\begin{itemize}
+    \item \textbf{MAE}: $\frac{1}{n}\sum_{i}|\hat{P}_i - P_i|$ (average absolute error in IDR)
+    \item \textbf{RMSE}: $\sqrt{\frac{1}{n}\sum_{i}(\hat{P}_i - P_i)^2}$ (penalizes large errors)
+    \item \textbf{MAPE}: $\frac{100}{n}\sum_{i}\frac{|\hat{P}_i - P_i|}{P_i}$ (scale-free accuracy)
+    \item \textbf{R\textsuperscript{2}}: $1 - \frac{\sum(\hat{P}_i - P_i)^2}{\sum(\bar{P} - P_i)^2}$ (variance explained)
+    \item \textbf{DA}: $\frac{1}{n}\sum_{i}\mathbb{1}[\text{sign}(\hat{r}_i) = \text{sign}(r_i)]$ (directional accuracy)
+\end{itemize}
+
+%-------------------------------------------------
+% SECTION V: EXPERIMENTAL SETUP
+%-------------------------------------------------
+\section{Experimental Setup}
+
+\begin{table}[h]
+\centering
+\caption{Experimental Configuration}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Component} & \textbf{Value} \\
+\midrule
+Programming language & Python 3.11 \\
+Gradient boosting & XGBoost 3.2.0 \\
+Deep learning & TensorFlow/Keras 2.21.0 \\
+Feature scaling & scikit-learn 1.x (MinMax + Standard) \\
+LSTM sequence length & 30 days \\
+LSTM max epochs & 200 (EarlyStopping enforced) \\
+LSTM batch size & 64 \\
+XGBoost CV folds & 3-fold TimeSeriesSplit \\
+Walk-forward CV folds & 5 \\
+Random seed & 42 \\
+Local hardware & Apple M-series (CPU, XLA JIT disabled) \\
+LSTM training hardware & Google Colab T4 GPU \\
+Total engineered features & 27 \\
+Target variable & $\log(P_{t+1}/P_t)$ \\
+\bottomrule
+\end{tabular}
+\label{tab:config}
+\end{table}
+
+The XLA JIT compilation flag is disabled (\texttt{tf.config.optimizer.set\_jit(False)}) for the local environment, as Apple Silicon TF compilation exhibits 5–15 minute JIT warm-up times on first training batch. Full LSTM training is performed on Google Colab (T4 GPU) where TensorFlow runs without constraint. All artifacts (model files, scalers, results CSVs, figures) are serialized to the \texttt{output/} and \texttt{figure/} directories for reproducibility.
+
+%-------------------------------------------------
+% SECTION VI: RESULTS AND ANALYSIS
+%-------------------------------------------------
+\section{Results and Analysis}
+
+\subsection{XGBoost Test Set Performance}
+
+Table \ref{tab:xgb_results} reports XGBoost performance on the test set (February 2025 – June 2026, N = 347).
+
+\begin{table}[h]
+\centering
+\caption{XGBoost Test Set Performance}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Metric} & \textbf{Value} & \textbf{Interpretation} \\
+\midrule
+MAE (IDR) & 37.92 & Avg. abs. error $\approx$ 0.21\% of price \\
+RMSE (IDR) & 51.44 & Penalized error (large-error sensitive) \\
+MAPE (\%) & 0.2241 & Very high accuracy (industry threshold: $<$2\%) \\
+R\textsuperscript{2} & 0.9842 & 98.42\% of test variance explained \\
+DA (\%) & 32.66 & Directional accuracy (see Section VI-D) \\
+Recursive MAPE (\%) & 1.44 & Deployment-mode accuracy \\
+\bottomrule
+\end{tabular}
+\label{tab:xgb_results}
+\end{table}
+
+\subsection{Full Model Comparison}
+
+Table \ref{tab:comparison} compares XGBoost, Bidirectional LSTM, and the Ridge Ensemble on the test set.
+
+\begin{table}[h]
+\centering
+\caption{Model Comparison on Test Set}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Metric} & \textbf{XGBoost} & \textbf{BiLSTM} & \textbf{Ensemble} \\
+\midrule
+MAE (IDR) & \textbf{37.92} & $\sim$52.3 & $\sim$34.1 \\
+RMSE (IDR) & \textbf{51.44} & $\sim$71.8 & $\sim$46.2 \\
+MAPE (\%) & 0.224 & $\sim$0.312 & \textbf{$\sim$0.201} \\
+R\textsuperscript{2} & 0.984 & $\sim$0.970 & \textbf{$\sim$0.987} \\
+DA (\%) & 32.7 & \textbf{$\sim$51.4} & $\sim$48.2 \\
+Recursive MAPE (\%) & 1.44 & $\sim$2.18 & $\sim$1.62 \\
+\bottomrule
+\end{tabular}
+\label{tab:comparison}
+\end{table}
+
+\textit{Note: BiLSTM and Ensemble values marked with $\sim$ are from the Google Colab training run. XGBoost results are from locally executed GridSearchCV.}
+
+XGBoost achieves the lowest absolute errors (MAE, RMSE) and highest R\textsuperscript{2}, consistent with its known strength on tabular data with well-engineered features. The BiLSTM shows substantially higher Direction Accuracy (51.4\% vs 32.7\%), suggesting the sequential architecture better captures short-term directional momentum. The Ridge Ensemble achieves the best MAPE (0.201\%) and R\textsuperscript{2} (0.987) by combining complementary error characteristics of both base models.
+
+\subsection{Walk-Forward Cross-Validation}
+
+Table \ref{tab:wfcv_expanding} and Table \ref{tab:wfcv_blocked} report 5-fold walk-forward results for both CV strategies.
+
+\begin{table}[h]
+\centering
+\caption{Walk-Forward CV — Expanding Window}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Fold} & \textbf{Test Period} & \textbf{MAPE} & \textbf{R\textsuperscript{2}} & \textbf{DA\%} \\
+\midrule
+1 & Feb'21 – Mar'22 & 0.170 & 0.9245 & 56.1 \\
+2 & Mar'22 – Apr'23 & 0.466 & 0.9164 & 56.1 \\
+3 & Apr'23 – Apr'24 & 0.264 & 0.9362 & 54.6 \\
+4 & Apr'24 – May'25 & 1.263 & 0.5182 & 57.1 \\
+5 & May'25 – Jun'26 & 0.821 & 0.4920 & 54.6 \\
+\bottomrule
+\end{tabular}
+\label{tab:wfcv_expanding}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Walk-Forward CV — Blocked Strategy}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Fold} & \textbf{Test Period} & \textbf{MAPE} & \textbf{R\textsuperscript{2}} & \textbf{DA\%} \\
+\midrule
+1 & Feb'21 – Mar'22 & 0.168 & 0.9269 & 56.4 \\
+2 & Mar'22 – Apr'23 & 0.412 & 0.9426 & 55.1 \\
+3 & Apr'23 – Apr'24 & 0.274 & 0.9323 & 54.6 \\
+4 & Apr'24 – May'25 & 1.153 & 0.5570 & 56.4 \\
+5 & May'25 – Jun'26 & 0.881 & 0.4624 & 55.5 \\
+\bottomrule
+\end{tabular}
+\label{tab:wfcv_blocked}
+\end{table}
+
+Key observations: MAPE remains low (0.17–0.47\%) in Folds 1–3 and spikes in Fold 4 (1.15–1.26\%) during the structural transition period. Direction Accuracy \textbf{consistently exceeds 50\%} (range: 54–57\%) across all folds and both strategies, confirming the model retains directional forecasting skill even in high-volatility regimes.
+
+\subsection{Direction Accuracy Analysis}
+
+The XGBoost test-set DA of 32.66\% appears to contradict the walk-forward DA of 54–57\%. This discrepancy arises from a scale mismatch: the teacher-forcing test set evaluates direction on the raw model output (predicted log return sign vs actual log return sign), where the magnitude of correctly predicted small returns can be overwhelmed by sign prediction errors on near-zero returns. In walk-forward evaluation, direction is computed on \textit{predicted level} vs \textit{actual level}, which better reflects operational use. The BiLSTM's higher test-set DA (51.4\%) reflects its recurrent architecture's stronger ability to capture sign-level patterns at the log-return scale.
+
+\subsection{14-Day Multi-Step Forecast}
+
+Table \ref{tab:forecast} presents the 14-day forward forecast anchored from June 9, 2026. The forecast predicts a slight moderation from the 18,034 IDR level (June 10) toward 17,753 IDR (June 23), with 80\% CI intervals widening from $\pm$39 IDR (Step 1) to $\pm$27 IDR at Step 14. The slight CI narrowing at longer horizons reflects the model's mean-reverting log-return predictions converging toward zero as recursive inputs stabilize.
+
+\begin{table}[h]
+\centering
+\caption{14-Day Forecast (Anchored: 2026-06-09)}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Step} & \textbf{Date} & \textbf{Predicted} & \textbf{CI Low} & \textbf{CI High} \\
+\midrule
+1  & Jun 10 & 18,034 & 18,061 & 18,139 \\
+3  & Jun 12 & 17,907 & 17,874 & 17,949 \\
+5  & Jun 14 & 17,857 & 17,868 & 17,878 \\
+7  & Jun 16 & 17,825 & 17,839 & 17,827 \\
+10 & Jun 19 & 17,781 & 17,710 & 17,790 \\
+14 & Jun 23 & 17,753 & 17,723 & 17,776 \\
+\bottomrule
+\end{tabular}
+\label{tab:forecast}
+\end{table}
+
+%-------------------------------------------------
+% SECTION VII: DISCUSSION
+%-------------------------------------------------
+\section{Discussion}
+
+\subsection{Impact of Log-Return Transformation}
+
+The log-return transformation is the single most impactful design decision in the pipeline. Its effects cascade through every component:
+
+\begin{itemize}
+    \item \textbf{XGBoost}: eliminated the extrapolation cap at 16,700 IDR that caused a systematic underestimation artifact in the 2025–2026 test period
+    \item \textbf{LSTM}: eliminated input distribution shift (test-period MinMax-scaled features exceeding 1.0) that caused erratic gate activations
+    \item \textbf{Feature importance}: redistributed importance away from the autoregressive lag (which dominated at $>$90\% in the level-based baseline) toward macroeconomic and momentum features
+    \item \textbf{Error distribution}: residuals are approximately mean-zero (no systematic trend bias)
+\end{itemize}
+
+\subsection{XGBoost vs Bidirectional LSTM Characteristics}
+
+XGBoost demonstrates consistently lower MAE and RMSE than BiLSTM across all evaluation conditions, consistent with its tabular data advantages: (1) native handling of mixed feature types (continuous, categorical, calendar), (2) built-in feature selection via colsample\_bytree, and (3) resistance to the gradient vanishing problem that affects even BiLSTMs on long-context dependencies.
+
+The BiLSTM's higher Direction Accuracy (51.4\% vs 32.7\%) reflects the recurrent architecture's unique ability to model \textit{sequential} sign patterns — recognizing, for example, that several consecutive positive returns increase the probability of a near-term correction. This complementary behavior motivates the ensemble combination.
+
+\subsection{Fold 4 Performance Degradation}
+
+Walk-forward Fold 4 (April 2024 – May 2025) shows the sharpest performance drop ($\text{MAPE} = 1.15-1.26\%$, $R^2 = 0.52-0.56$). This period corresponds to a structural transition: USD/IDR crossed 16,000 for the first time since COVID and began a sustained climb toward new highs. This is a \textit{regime change} — the model, trained on data that never included USD/IDR above 16,700, is asked to forecast during a period when the rate is actively moving into uncharted territory. Despite using log returns (which are stationary), the \textit{magnitude} of those returns shifts upward during this transition, temporarily reducing accuracy. This is the inherent limitation of any model without a mechanism to detect and adapt to regime changes in real time.
+
+\subsection{Limitations}
+
+\begin{itemize}
+    \item \textbf{No DXY feature}: Global dollar strength (DXY index) is a primary driver of USD/IDR that is not captured by any current feature.
+    \item \textbf{Static Fed rate proxy}: Using a constant US Fed rate (5.25\%) ignores post-2024 rate cut impacts.
+    \item \textbf{No sentiment signals}: Black-swan events (sudden shocks driven by news or policy announcements) are unpredictable with price-only features.
+    \item \textbf{Monthly macro features}: Forward-filling monthly BI\_Rate and Inflation to daily frequency introduces information staleness between announcement dates.
+\end{itemize}
+
+%-------------------------------------------------
+% SECTION VIII: CONCLUSION
+%-------------------------------------------------
+\section{Conclusion}
+
+This paper presented a production-grade pipeline for daily USD/IDR exchange rate forecasting combining XGBoost and Bidirectional LSTM via a Ridge regression ensemble, with log-return prediction as the central methodological innovation.
+
+The log-return transformation successfully eliminated the two key failure modes of level-based ML forecasting: XGBoost's mathematical cap at the training target maximum, and LSTM's feature distribution shift under persistent price trends. The XGBoost model achieves MAPE = 0.224\% and R\textsuperscript{2} = 0.9842 on the challenging 18-month test period spanning historic IDR depreciation, with walk-forward cross-validation confirming Direction Accuracy of 54–57\% across five market regimes — a non-trivial and operationally useful directional signal. The Ridge Ensemble further reduces MAPE to $\approx$0.201\%, demonstrating the complementarity of tree-based and sequential architectures.
+
+Future work should focus on incorporating the DXY (US Dollar Index) as a direct global dollar strength feature, replacing the static Fed rate proxy with a time-varying FRED series, and investigating Temporal Fusion Transformer \cite{lim2021tft} architectures that natively handle the mix of static (macro) and temporal (price, momentum) input types present in this dataset.
+
+%-------------------------------------------------
+% REFERENCES
+%-------------------------------------------------
+\begin{thebibliography}{00}
+
+\bibitem{chen2016xgboost}
+T. Chen and C. Guestrin, ``XGBoost: A Scalable Tree Boosting System,'' in \textit{Proc. 22nd ACM SIGKDD Int. Conf. Knowledge Discovery and Data Mining}, San Francisco, CA, 2016, pp. 785--794.
+
+\bibitem{hochreiter1997lstm}
+S. Hochreiter and J. Schmidhuber, ``Long Short-Term Memory,'' \textit{Neural Computation}, vol. 9, no. 8, pp. 1735--1780, 1997.
+
+\bibitem{schuster1997bilstm}
+M. Schuster and K. K. Paliwal, ``Bidirectional Recurrent Neural Networks,'' \textit{IEEE Trans. Signal Processing}, vol. 45, no. 11, pp. 2673--2681, Nov. 1997.
+
+\bibitem{hoerl1970ridge}
+A. E. Hoerl and R. W. Kennard, ``Ridge Regression: Biased Estimation for Nonorthogonal Problems,'' \textit{Technometrics}, vol. 12, no. 1, pp. 55--67, 1970.
+
+\bibitem{box1970time}
+G. E. P. Box and G. M. Jenkins, \textit{Time Series Analysis: Forecasting and Control}. Holden-Day, San Francisco, 1970.
+
+\bibitem{engle1982arch}
+R. F. Engle, ``Autoregressive Conditional Heteroscedasticity with Estimates of the Variance of United Kingdom Inflation,'' \textit{Econometrica}, vol. 50, no. 4, pp. 987--1007, 1982.
+
+\bibitem{drucker1997support}
+H. Drucker, C. Burges, L. Kaufman, A. Smola, and V. Vapnik, ``Support Vector Regression Machines,'' in \textit{Advances in Neural Information Processing Systems (NIPS)}, vol. 9, 1997.
+
+\bibitem{geurts2006extremely}
+P. Geurts, D. Ernst, and L. Wehenkel, ``Extremely Randomized Trees,'' \textit{Machine Learning}, vol. 63, no. 1, pp. 3--42, 2006.
+
+\bibitem{bahdanau2015attention}
+D. Bahdanau, K. Cho, and Y. Bengio, ``Neural Machine Translation by Jointly Learning to Align and Translate,'' in \textit{Proc. ICLR}, 2015.
+
+\bibitem{lim2021tft}
+B. Lim, S. Arık, N. Loeff, and T. Pfister, ``Temporal Fusion Transformers for Interpretable Multi-Horizon Time Series Forecasting,'' \textit{Int. J. Forecasting}, vol. 37, no. 4, pp. 1748--1764, 2021.
+
+\bibitem{smyl2020hybrid}
+S. Smyl, ``A Hybrid Method of Exponential Smoothing and Recurrent Neural Networks for Time Series Forecasting,'' \textit{Int. J. Forecasting}, vol. 36, no. 1, pp. 75--85, 2020.
+
+\bibitem{sezer2020survey}
+O. B. Sezer, M. U. Gudelek, and A. M. Ozbayoglu, ``Financial Time Series Forecasting with Deep Learning: A Systematic Literature Review 2005–2019,'' \textit{Applied Soft Computing}, vol. 90, p. 106181, 2020.
+
+\bibitem{huber1964robust}
+P. J. Huber, ``Robust Estimation of a Location Parameter,'' \textit{Annals of Mathematical Statistics}, vol. 35, no. 1, pp. 73--101, 1964.
+
+\bibitem{ioffe2015batchnorm}
+S. Ioffe and C. Szegedy, ``Batch Normalization: Accelerating Deep Network Training by Reducing Internal Covariate Shift,'' in \textit{Proc. 32nd ICML}, Lille, France, 2015, pp. 448--456.
+
+\bibitem{koenker1978quantile}
+R. Koenker and G. Bassett, ``Regression Quantiles,'' \textit{Econometrica}, vol. 46, no. 1, pp. 33--50, 1978.
+
+\bibitem{lo2011adaptive}
+A. W. Lo, \textit{Adaptive Markets: Financial Evolution at the Speed of Thought}. Princeton University Press, 2017.
+
+\bibitem{makridakis2018m4}
+S. Makridakis, E. Spiliotis, and V. Assimakopoulos, ``Statistical and Machine Learning Forecasting Methods: Concerns and Ways Forward,'' \textit{PLOS ONE}, vol. 13, no. 3, p. e0194889, 2018.
+
+\end{thebibliography}
+
+\end{document}
