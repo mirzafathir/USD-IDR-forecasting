@@ -1,0 +1,61 @@
+name: CI — USD/IDR Forecasting Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check (py_compile)
+        run: |
+          python -m py_compile train_fp.py app.py api.py
+          python -m py_compile src/config.py src/features.py src/evaluation.py src/inference.py
+
+      - name: Import check — src modules
+        run: python -c "from src.config import cfg; from src.features import build_features; from src.evaluation import evaluate; print('src imports OK')"
+
+      - name: Import check — API
+        run: python -c "import api; print('api import OK')"
+
+      - name: Dataset integrity check
+        run: |
+          python - <<'EOF'
+          import pandas as pd
+          df = pd.read_csv("dataset_harian_final.csv")
+          assert len(df) > 2000, f"Dataset too short: {len(df)} rows"
+          assert "USD_IDR" in df.columns, "USD_IDR column missing"
+          print(f"Dataset OK: {len(df)} rows, {df.columns.tolist()}")
+          EOF
+
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: lint-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t usd-idr-forecast:ci .
+
+      - name: Verify container starts
+        run: |
+          docker run --rm -d --name test_container -p 8501:8501 usd-idr-forecast:ci
+          sleep 10
+          docker logs test_container
+          docker stop test_container || true

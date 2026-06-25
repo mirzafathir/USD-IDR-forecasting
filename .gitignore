@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments
+venv/
+env/
+.venv/
+ENV/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Secrets
+.env
+.env.*
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Claude Code internal
+.claude/
+
+# Training logs
+training_log.txt
+nohup.out
+
+# Temp files dari upload script
+_*_tmp.*
+
+# Model artifacts besar — EXCLUDE (>100MB, GitHub limit)
+# Regenerate: python train_fp.py --fast  (~15 menit)
+output/*.pkl
+output/*.keras
+output/*.h5
+
+# Keep: CSV + JSON (kecil, dibutuhkan dashboard)
+!output/model_config.json
+!output/evaluation_results.csv
+!output/comparison_table.csv
+!output/walk_forward_results.csv
+!output/walk_forward_blocked_results.csv
+!output/multistep_forecast_14d.csv
+!output/predict_step_test_results.csv
+
+# Figures — commit semua
+# figure/*.png  <- keep
+
+# Dataset — commit (97KB, aman)
+# dataset_harian_final.csv  <- keep
